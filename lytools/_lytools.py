@@ -2670,13 +2670,17 @@ class Tools:
 
         return df
 
-    def df_bin_iterator(self, df, col, bins):
+    def df_bin_iterator(self, df, col, bins, precision=3):
         df_copy = df.copy()
-        df_copy[f'{col}_bins'] = pd.cut(df[col], bins=bins)
+        df_copy[f'{col}_bins'] = pd.cut(df[col], bins=bins, precision=precision)
         df_group = df_copy.groupby([f'{col}_bins'])
         for name,df_group_i in df_group:
-            name_str = str(name[0])
-            yield df_group_i, name_str
+            # print(name[0])
+            # exit()
+            # name_str = str(name[0])
+            left = name[0].left
+            right = name[0].right
+            yield df_group_i, left, right
 
     def get_digit_str(self,total_len,idx):
         digit = math.log(total_len, 10) + 1
@@ -6366,15 +6370,20 @@ class RasterIO_Func:
         with rasterio.open(outf, "w", **profile) as dst:
             dst.write(subset)
 
-    def mosaic_arrays(self,array_list,profile_list,istqdm=True):
+    def mosaic_arrays(self,array_list,profile_list,istqdm=True,**kwargs):
         datasets = []
+        assert len(array_list) == len(profile_list)
 
         if istqdm:
-            iter_obj = tqdm(zip(array_list, profile_list),total=len(array_list),desc='mosaic')
+            iter_obj = tqdm(range(len(array_list)),total=len(array_list),desc='mosaic')
         else:
-            iter_obj = zip(array_list, profile_list)
-
-        for arr, prof in iter_obj:
+            iter_obj = range(len(array_list))
+        # for arr, prof in iter_obj:
+        for i in iter_obj:
+            arr = array_list[i]
+            prof = profile_list[i]
+            # print(arr.ndim)
+            # print(prof)
             if arr.ndim == 2 and prof["count"] == 1:
                 arr = arr[np.newaxis, :, :]
 
@@ -6388,7 +6397,7 @@ class RasterIO_Func:
             with memfile.open(**prof) as dataset:
                 dataset.write(arr)
             datasets.append(memfile.open())
-        mosaic, mosaic_transform = merge(datasets)
+        mosaic, mosaic_transform = merge(datasets,**kwargs)
         out_profile = profile_list[0].copy()
         out_profile.update({
             "height": mosaic.shape[1],
@@ -6397,7 +6406,7 @@ class RasterIO_Func:
         })
         return mosaic,out_profile
 
-    def mosaic_tifs(self,flist,outf,bigtiff="NO",istqdm=True):
+    def mosaic_tifs(self,flist,outf,bigtiff="NO",istqdm=True,**kwargs):
         array_list = []
         profile_list = []
         if istqdm:
@@ -6410,7 +6419,7 @@ class RasterIO_Func:
             array_list.append(array)
             profile_list.append(profile)
             bands_description = self.read_tif_band_names(fpath)
-        mosaic,out_profile = self.mosaic_arrays(array_list,profile_list,istqdm)
+        mosaic,out_profile = self.mosaic_arrays(array_list,profile_list,istqdm,**kwargs)
         if bigtiff == "YES":
             out_profile.update(bigtiff=bigtiff)
         self.write_tif_multi_bands(mosaic, outf, out_profile,bands_description=bands_description)
@@ -6467,6 +6476,9 @@ class RasterIO_Func:
                         resampling=resampling_method
                     )
 
+    def resample_tif(self,*args,**kwargs):
+        return self.reproject_tif(*args,**kwargs)
+
     def build_pyramid(self,
             tif_path,
             levels=(2, 4, 8, 16),
@@ -6499,8 +6511,7 @@ class RasterIO_Func:
             ds.build_overviews(levels, resampling_method)
             ds.update_tags(ns='rio_overview', resampling=resampling)
 
-    def clip_tif_by_bounds(self,in_tif,out_tif,bounds):
-
+    def clip_tif_by_bounds(self,in_tif,out_tif,bounds,**kwargs):
 
         with rasterio.open(in_tif) as src:
             minx, miny, maxx, maxy = bounds
@@ -6513,7 +6524,7 @@ class RasterIO_Func:
             geoms = [mapping(g) for g in geo_df.geometry.values]
 
             # Clip the raster
-            out_image, out_transform = mask(dataset=src, shapes=geoms, crop=True)
+            out_image, out_transform = mask(dataset=src, shapes=geoms, crop=True,**kwargs)
 
             # Update metadata for the output file
             # src.pro
@@ -6549,9 +6560,9 @@ class RasterIO_Func:
         minx, miny, maxx, maxy = originX, endY, endX, originY
         return minx, miny, maxx, maxy
 
-    def clip_tif_by_tif(self,in_tif,out_tif,clip_tif):
+    def clip_tif_by_tif(self,in_tif,out_tif,clip_tif,**kwargs):
         bounds = self.get_tif_bounds_(clip_tif)
-        self.clip_tif_by_bounds(in_tif,out_tif,bounds)
+        self.clip_tif_by_bounds(in_tif,out_tif,bounds,**kwargs)
 
     def pick_3darray_by_bands_description(self,fpath,selected_band_description):
         tif_bands_description = self.read_tif_band_names(fpath)
@@ -6659,6 +6670,36 @@ class RasterIO_Func:
 
     def spatial_dict_to_tif(self,*args,**kwargs):
         DIC_and_DF().spatial_dict_to_tif(*args,**kwargs)
+
+    def align_tif(self,fpath,reference_path,outpath):
+
+        with rasterio.open(reference_path) as ref:
+            ref_transform = ref.transform
+            ref_crs = ref.crs
+            ref_width = ref.width
+            ref_height = ref.height
+
+        with rasterio.open(fpath) as src:
+            out_meta = src.meta.copy()
+            out_meta.update({
+                'crs': ref_crs,
+                'transform': ref_transform,
+                'width': ref_width,
+                'height': ref_height,
+                'nodata': src.nodata if src.nodata is not None else -9999
+            })
+
+            with rasterio.open(outpath, 'w', **out_meta) as dst:
+                for i in range(1, src.count + 1):
+                    reproject(
+                        source=rasterio.band(src, i),
+                        destination=rasterio.band(dst, i),
+                        src_transform=src.transform,
+                        src_crs=src.crs,
+                        dst_transform=ref_transform,
+                        dst_crs=ref_crs,
+                        resampling=Resampling.bilinear
+                    )
 
 class Block_Handler:
     '''
