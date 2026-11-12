@@ -217,6 +217,15 @@ class Tools:
     def save_df(self, df, outf):
         df.to_pickle(outf)
 
+    def save_df_to_parquet(self,df,outpath):
+        df.to_parquet(outpath)
+
+    def load_df_from_parquet(self,inpath,columns=None,**kwargs):
+        df = pd.read_parquet(inpath,columns=columns,**kwargs)
+        if 'pix' in df.columns:
+            df['pix'] = df['pix'].apply(lambda x: (int(x[0]), int(x[1])))
+        return df
+
     def df_to_excel(self, df, dff, n=1000, random=False):
         if n == None:
             df.to_excel('{}.xlsx'.format(dff))
@@ -3827,7 +3836,9 @@ class MULTIPROCESS:
     def func_wrapper(self, *args, **kwargs):
         if not self.istqdm_inner:
             tqdm.__init__ = partialmethod(tqdm.__init__, disable=True)
-        return self.func(*args, **kwargs)
+            results = self.func(*args, **kwargs)
+            tqdm.__init__ = partialmethod(tqdm.__init__, disable=False)
+            return results
 
     def run(self, njobs, process_or_thread='p',ispathos=False, **kwargs):
         assert njobs > 0
@@ -3849,6 +3860,7 @@ class MULTIPROCESS:
         if process_or_thread == 'p':
             if ispathos:
                 pool.clear()
+
         return results
 
 
@@ -6314,6 +6326,10 @@ class RasterIO_Func:
                 col_list.append(col)
         return row_list, col_list
 
+    def row_col_to_coords(self, row, col, profile):
+        x, y = rasterio.transform.xy(profile['transform'], row, col)
+        return x, y
+
     def extract_value_from_tif_by_row_col(self,row_list,col_list,fpath):
         value_list = []
         with rasterio.open(fpath) as src:
@@ -6373,12 +6389,12 @@ class RasterIO_Func:
     def mosaic_arrays(self,array_list,profile_list,istqdm=True,**kwargs):
         datasets = []
         assert len(array_list) == len(profile_list)
-
         if istqdm:
             iter_obj = tqdm(range(len(array_list)),total=len(array_list),desc='mosaic')
         else:
             iter_obj = range(len(array_list))
         # for arr, prof in iter_obj:
+        tqdm.__init__ = partialmethod(tqdm.__init__, disable=False)
         for i in iter_obj:
             arr = array_list[i]
             prof = profile_list[i]
@@ -6406,25 +6422,154 @@ class RasterIO_Func:
         })
         return mosaic,out_profile
 
-    def mosaic_tifs(self,flist,outf,bigtiff="NO",istqdm=True,**kwargs):
+    def mosaic_tifs(self,flist,outf,bigtiff="NO",istqdm=False,multiprocess:int=4,**kwargs):
+
+        # if istqdm:
+        #     iter_obj = tqdm(flist,desc='read tifs')
+        # else:
+        #     iter_obj = flist
+        bands_description = None
+        params_list = []
+
+        for fpath in flist:
+            bands_description = self.read_tif_band_names(fpath)
+            params_list.append((fpath,))
+
+        results_list = MULTIPROCESS(self.kernel_mosaic_tifs,params_list,istqdm=istqdm).run(multiprocess,process_or_thread='t',desc='read tifs')
+
         array_list = []
         profile_list = []
-        if istqdm:
-            iter_obj = tqdm(flist,desc='read tifs')
-        else:
-            iter_obj = flist
-        bands_description = None
-        for fpath in iter_obj:
-            array,profile = self.read_tif(fpath)
+        for array,profile in results_list:
             array_list.append(array)
             profile_list.append(profile)
-            bands_description = self.read_tif_band_names(fpath)
+        print(f"Mosaicing {len(array_list)} arrays...")
         mosaic,out_profile = self.mosaic_arrays(array_list,profile_list,istqdm,**kwargs)
         if bigtiff == "YES":
             out_profile.update(bigtiff=bigtiff)
+        out_profile['blockxsize'] = 32
+        out_profile['blockysize'] = 32
+        out_profile['compress'] = 'lzw'
+        print(f"Writing mosaic to {outf}...")
         self.write_tif_multi_bands(mosaic, outf, out_profile,bands_description=bands_description)
 
         pass
+    def kernel_mosaic_tifs(self,params):
+        fpath, = params
+        array, profile = self.read_tif(fpath)
+        return array, profile
+
+
+    def mosaic_tifs_cog(self,tile_paths, mosaic_path, output_cog_path):
+        """Mosaic tiles, keeping the first valid pixel in tile_paths order, then create a COG."""
+        if not tile_paths:
+            raise ValueError(f'No input tiles found; cannot create mosaic at {mosaic_path}')
+
+        os.makedirs(os.path.dirname(mosaic_path), exist_ok=True)
+        reference = None
+        left = bottom = float('inf')
+        right = top = float('-inf')
+
+        for path in tqdm(tile_paths, desc='Checking raster metadata'):
+            with rasterio.open(path) as src:
+                transform = src.transform
+                if not np.isclose(transform.b, 0) or not np.isclose(transform.d, 0):
+                    raise ValueError(f'Rotated rasters are not supported: {path}')
+                if transform.a <= 0 or transform.e >= 0:
+                    raise ValueError(f'Expected north-up rasters: {path}')
+
+                if reference is None:
+                    reference = {
+                        'crs': src.crs,
+                        'transform': transform,
+                        'width': src.width,
+                        'height': src.height,
+                        'count': src.count,
+                        'dtypes': src.dtypes,
+                        'nodata': src.nodata,
+                    }
+                elif (src.crs != reference['crs'] or
+                      src.count != reference['count'] or
+                      src.dtypes != reference['dtypes'] or
+                      not np.isclose(transform.a, reference['transform'].a) or
+                      not np.isclose(transform.e, reference['transform'].e) or
+                      src.nodata != reference['nodata']):
+                    raise ValueError(f'Raster metadata does not match the mosaic grid: {path}')
+
+                left = min(left, transform.c)
+                right = max(right, transform.c + src.width * transform.a)
+                bottom = min(bottom, transform.f + src.height * transform.e)
+                top = max(top, transform.f)
+        base_transform = reference['transform']
+        xres, yres = base_transform.a, -base_transform.e
+        width_float = (right - left) / xres
+        height_float = (top - bottom) / yres
+        width, height = round(width_float), round(height_float)
+        if not np.isclose(width_float, width) or not np.isclose(height_float, height):
+            raise ValueError('Input raster bounds do not align to a common pixel grid')
+
+        mosaic_transform = from_origin(left, top, xres, yres)
+        mosaic_profile = {
+            'driver': 'GTiff',
+            'width': width,
+            'height': height,
+            'count': reference['count'],
+            'dtype': reference['dtypes'][0],
+            'crs': reference['crs'],
+            'transform': mosaic_transform,
+            'nodata': reference['nodata'],
+            'compress': 'lzw',
+            'tiled': True,
+            'blockxsize': 512,
+            'blockysize': 512,
+            'BIGTIFF': 'IF_SAFER',
+            'num_threads': '32',
+        }
+
+        print(f'Writing mosaic GeoTIFF: {mosaic_path} ({width} x {height})')
+        with rasterio.open(mosaic_path, 'w+', **mosaic_profile) as dst:
+
+            # Write in reverse order so earlier valid pixels take precedence.
+            for path in tqdm(list(reversed(tile_paths)), desc='Writing mosaic windows'):
+
+                with rasterio.open(path) as src:
+                    col_offset_float = (src.transform.c - left) / xres
+                    row_offset_float = (top - src.transform.f) / yres
+                    col_offset, row_offset = round(col_offset_float), round(row_offset_float)
+                    if (not np.isclose(col_offset_float, col_offset) or
+                            not np.isclose(row_offset_float, row_offset)):
+                        raise ValueError(f'Raster origin is not aligned to the mosaic grid: {path}')
+
+                    for _, src_window in src.block_windows(1):
+                        dst_window = Window(
+                            col_offset + src_window.col_off,
+                            row_offset + src_window.row_off,
+                            src_window.width, src_window.height,
+                        )
+                        data = src.read(window=src_window, masked=True)
+                        existing = dst.read(window=dst_window)
+                        np.copyto(existing, data.data, where=~np.ma.getmaskarray(data))
+                        dst.write(existing, window=dst_window)
+
+        os.makedirs(os.path.dirname(output_cog_path), exist_ok=True)
+        print(f'Creating COG: {output_cog_path}')
+        raster_copy(
+            mosaic_path,
+            output_cog_path,
+            driver='COG',
+            compress='lzw',
+            predictor='2',
+            blocksize=512,
+            num_threads='16',
+            resampling='NEAREST',
+            bigtiff='IF_SAFER',
+        )
+        if not isfile(output_cog_path):
+            raise RuntimeError(f'Rasterio did not write the COG: {output_cog_path}')
+        with rasterio.open(output_cog_path) as cog:
+            if (cog.width != width or cog.height != height or
+                    cog.count != reference['count'] or cog.crs != reference['crs']):
+                raise RuntimeError(f'COG metadata does not match the mosaic: {output_cog_path}')
+        print(f'COG created: {output_cog_path}')
 
 
     def get_tif_bounds(self,fpath):
@@ -6671,7 +6816,7 @@ class RasterIO_Func:
     def spatial_dict_to_tif(self,*args,**kwargs):
         DIC_and_DF().spatial_dict_to_tif(*args,**kwargs)
 
-    def align_tif(self,fpath,reference_path,outpath):
+    def align_tif(self,fpath,reference_path,outpath, **profile):
 
         with rasterio.open(reference_path) as ref:
             ref_transform = ref.transform
@@ -6688,6 +6833,8 @@ class RasterIO_Func:
                 'height': ref_height,
                 'nodata': src.nodata if src.nodata is not None else -9999
             })
+            for key in profile:
+                out_meta[key] = profile[key]
 
             with rasterio.open(outpath, 'w', **out_meta) as dst:
                 for i in range(1, src.count + 1):
