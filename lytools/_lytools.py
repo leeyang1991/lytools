@@ -3836,11 +3836,13 @@ class MULTIPROCESS:
             return getattr, (m.__self__, m.__func__.__name__)
 
     def func_wrapper(self, *args, **kwargs):
-        if not self.istqdm_inner:
-            tqdm.__init__ = partialmethod(tqdm.__init__, disable=True)
-            results = self.func(*args, **kwargs)
-            tqdm.__init__ = partialmethod(tqdm.__init__, disable=False)
-            return results
+        if self.istqdm_inner:
+            return self.func(*args, **kwargs)
+
+        tqdm.__init__ = partialmethod(tqdm.__init__, disable=True)
+        results = self.func(*args, **kwargs)
+        tqdm.__init__ = partialmethod(tqdm.__init__, disable=False)
+        return results
 
     def run(self, njobs, process_or_thread='p',ispathos=False, **kwargs):
         assert njobs > 0
